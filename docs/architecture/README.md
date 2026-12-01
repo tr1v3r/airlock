@@ -6,6 +6,8 @@ These diagrams explain implemented behavior and route readers to runnable exampl
 source contracts and regression tests. Diagram prose is Chinese with unchanged API
 names; this English guide covers the same entry points and limits.
 
+[Request admission, chunk leases and the open gateway-partition question](admission-call-chain.md)
+
 ## Reading paths
 
 - **Users**: 01 overview → 02 local admission; for shared capacity, continue with 05 lease → 08 supervision.
