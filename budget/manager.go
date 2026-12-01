@@ -139,9 +139,6 @@ type Manager struct {
 	// controlGate serializes control iterations and shutdown without blocking mu on I/O.
 	controlGate chan struct{}
 
-	// returns holds frozen donations, owned exclusively by controlGate.
-	returns []frozenReturn
-
 	// lifetime cancels control RPCs and queued callers on shutdown.
 	lifetime context.Context
 
@@ -153,6 +150,9 @@ type Manager struct {
 
 	// stopped records that stop was closed, guarding Close idempotency.
 	stopped bool
+
+	// returns holds frozen donations, owned exclusively by controlGate.
+	returns []frozenReturn
 }
 
 // New validates opts, constructs the shared budget source, and starts the
