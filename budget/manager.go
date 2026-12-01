@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tr1v3r/airlock"
+	"github.com/tr1v3r/airlock/internal/protocol"
 )
 
 // Options configures a Manager. Zero optional fields select the documented
@@ -96,6 +97,12 @@ type chunkSource interface {
 	Acquire(ctx context.Context, tenant string, weight int) (chunkLease, error)
 }
 
+// frozenReturn retains the identity of a donated chunk after an uncertain release.
+type frozenReturn struct {
+	lease      chunkLease
+	retryUntil time.Time
+}
+
 // defaultDenominations is the fallback denomination set, largest first.
 var defaultDenominations = []int{16, 4, 1}
 
@@ -131,6 +138,9 @@ type Manager struct {
 
 	// controlGate serializes control iterations and shutdown without blocking mu on I/O.
 	controlGate chan struct{}
+
+	// returns holds frozen donations, owned exclusively by controlGate.
+	returns []frozenReturn
 
 	// lifetime cancels control RPCs and queued callers on shutdown.
 	lifetime context.Context
@@ -173,6 +183,10 @@ func New(opts Options) (*Manager, error) {
 func newManager(src chunkSource, opts Options) (*Manager, error) {
 	if src == nil {
 		return nil, errors.New("budget: nil chunk source")
+	}
+
+	if opts.Policy.LeaseTTL == 0 {
+		opts.Policy.LeaseTTL = protocol.DefaultLeaseTTL
 	}
 
 	if opts.Resource == "" {
@@ -569,6 +583,7 @@ func (m *Manager) Close(ctx context.Context) error {
 	m.chunks = unreleasedChunks
 	m.mu.Unlock()
 
+	errs = append(errs, m.retryReturns(ctx, len(m.returns)))
 	return errors.Join(errs...)
 }
 
@@ -729,6 +744,13 @@ func (m *Manager) step() {
 	}
 
 	m.mu.Unlock()
+	// Retry at most one old donation per tick, after serving renewal and growth.
+	if len(m.returns) > 0 {
+		ctx, cancel := m.operationContext()
+		_ = m.retryReturns(ctx, 1)
+		cancel()
+	}
+
 	if !shrink {
 		return
 	}
@@ -746,7 +768,7 @@ func (m *Manager) step() {
 			}
 		}
 
-		if candidate < 0 || m.stopped {
+		if candidate < 0 || m.stopped || len(m.returns) >= m.opts.MaxChunks {
 			m.mu.Unlock()
 			return
 		}
@@ -766,7 +788,36 @@ func (m *Manager) step() {
 		m.resizeLocked()
 		m.mu.Unlock()
 		ctx, cancel := m.operationContext()
-		_ = c.Release(ctx)
+		start := time.Now()
+		err := c.Release(ctx)
 		cancel()
+		if err != nil {
+			// Never renew or readmit a donated chunk. Even an uncommitted
+			// return stops costing capacity after the last grant's full TTL.
+			m.returns = append(m.returns, frozenReturn{lease: c, retryUntil: start.Add(m.opts.Policy.LeaseTTL)})
+		}
 	}
+}
+
+// retryReturns rotates uncertain donations to the back so one failure cannot
+// starve other returns. The control gate owns the list across the bounded RPC.
+func (m *Manager) retryReturns(ctx context.Context, count int) error {
+	var errs []error
+	for range count {
+		r := m.returns[0]
+		m.returns[0] = frozenReturn{}
+		m.returns = m.returns[1:]
+		if !time.Now().Before(r.retryUntil) {
+			continue
+		}
+		err := ctx.Err()
+		if err == nil {
+			err = r.lease.Release(ctx)
+		}
+		if err != nil && !errors.Is(err, airlock.ErrNotFound) && !errors.Is(err, airlock.ErrSubmitExpired) {
+			errs = append(errs, err)
+			m.returns = append(m.returns, r)
+		}
+	}
+	return errors.Join(errs...)
 }
