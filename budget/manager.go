@@ -132,11 +132,15 @@ type Manager struct {
 	// controlGate serializes control iterations and shutdown without blocking mu on I/O.
 	controlGate chan struct{}
 
-	// lifetime cancels control RPCs and queued callers on shutdown.
+	// lifetime cancels growth, donation and queued callers on shutdown.
 	lifetime context.Context
 
 	// cancel stops lifetime when Close freezes admission.
 	cancel context.CancelFunc
+
+	// renewals lets an in-flight renewal finish when shutdown finds active work.
+	renewals     context.Context
+	stopRenewals context.CancelFunc
 
 	// pending registers each waiting request once, including its weight.
 	pending map[*int]int
@@ -265,18 +269,21 @@ func newManager(src chunkSource, opts Options) (*Manager, error) {
 	}
 
 	lifetime, cancel := context.WithCancel(context.Background())
+	renewals, stopRenewals := context.WithCancel(context.Background())
 	controlGate := make(chan struct{}, 1)
 	controlGate <- struct{}{}
 
 	return &Manager{
-		opts:        opts,
-		src:         src,
-		local:       local,
-		stop:        make(chan struct{}),
-		controlGate: controlGate,
-		lifetime:    lifetime,
-		cancel:      cancel,
-		pending:     make(map[*int]int),
+		opts:         opts,
+		src:          src,
+		local:        local,
+		stop:         make(chan struct{}),
+		controlGate:  controlGate,
+		lifetime:     lifetime,
+		cancel:       cancel,
+		renewals:     renewals,
+		stopRenewals: stopRenewals,
+		pending:      make(map[*int]int),
 	}, nil
 }
 
@@ -490,9 +497,9 @@ func (m *Manager) resizeLocked() {
 	_ = m.local.Resize(held)
 }
 
-// Close stops new admission, cancels control I/O, then waits for the current
-// control iteration and outstanding permits before returning chunks. A deadline
-// leaves unreturned chunks charged and frozen; another Close may retry cleanup.
+// Close freezes admission and continues renewing valid chunks while outstanding
+// permits drain and ctx remains live. Loss of connectivity can still expire
+// backing leases. On timeout another Close may resume draining and cleanup.
 func (m *Manager) Close(ctx context.Context) error {
 	if ctx == nil {
 		panic("budget: nil context")
@@ -507,6 +514,9 @@ func (m *Manager) Close(ctx context.Context) error {
 	}
 
 	m.resizeLocked()
+	if m.local.Stats().InUse == 0 {
+		m.stopRenewals()
+	}
 	m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -519,35 +529,54 @@ func (m *Manager) Close(ctx context.Context) error {
 	case <-m.controlGate:
 	}
 
-	defer func() { m.controlGate <- struct{}{} }()
-
-	if err := ctx.Err(); err != nil {
+	// A slow backend must not hold the caller past its deadline. The gate
+	// remains with this cleanup until its last backend operation returns.
+	done := make(chan error, 1)
+	go func() {
+		defer func() { m.controlGate <- struct{}{} }()
+		done <- m.drain(ctx)
+	}()
+	select {
+	case err := <-done:
 		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+}
 
-	// Existing permits still represent application work; wait for their release
-	// rather than returning budget when the caller's deadline expires.
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		m.mu.Lock()
-		inUse := m.local.Stats().InUse
-		m.mu.Unlock()
-		if inUse == 0 {
-			break
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-
+// drain owns controlGate. Once frozen, no new permits or chunks can appear.
+func (m *Manager) drain(ctx context.Context) error {
+	m.stopRenewals()
 	m.mu.Lock()
 	chunks := append([]chunkLease(nil), m.chunks...)
 	m.mu.Unlock()
+
+	checkDrain := time.NewTicker(time.Millisecond)
+	defer checkDrain.Stop()
+	renew := time.NewTimer(0)
+	defer renew.Stop()
+
+	// Renew on taking control, since the previous step may already be a full
+	// interval old. Preserve all identities for owner-checked final cleanup.
+	for m.local.Stats().InUse != 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-checkDrain.C:
+		case <-renew.C:
+			renew.Reset(m.opts.Interval)
+			for _, c := range chunks {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if c.Valid() {
+					op, cancel := context.WithTimeout(ctx, m.opts.OperationTimeout)
+					_ = c.Renew(op) // A failed renewal permanently invalidates the chunk.
+					cancel()
+				}
+			}
+		}
+	}
 
 	// Failed or unsent returns stay frozen and retain their identities so a
 	// later Close call can retry without making them available locally again.
@@ -612,7 +641,7 @@ func (m *Manager) step() {
 	// Renew outside the admission mutex; a failed lease never backs new work.
 	live := make([]chunkLease, 0, len(chunks))
 	for _, c := range chunks {
-		ctx, cancel := m.operationContext()
+		ctx, cancel := context.WithTimeout(m.renewals, m.opts.OperationTimeout)
 		err := c.Renew(ctx)
 		cancel()
 		if err == nil && c.Valid() {
