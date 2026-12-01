@@ -11,6 +11,7 @@ flowchart TD
   D -->|Queued| O["用原请求身份 Observe"]
   D -->|Granted| L["校验权重和有效期，返回 Lease"]
   O -->|Granted| L
+  O -->|调用方取消| K["使用独立的有界上下文取消原请求"]
   L --> X["续租、释放或到期"]
   M["budget.Manager 控制循环"] -->|申请整块额度| S
   L --> H["有效 chunk 决定本地容量"]
@@ -19,6 +20,8 @@ flowchart TD
 ```
 
 本地等待者获批后，迟到的取消仍会返回 Permit，调用方负责释放。分层预算中，释放 Permit 只减少本地占用；控制循环独立决定何时归还整块额度。[本地准入](../../airlock.go#L203) · [共享申请](../../shared.go#L143) · [逐请求准入](../../budget/manager.go#L305) · [预算控制循环](../../budget/manager.go#L594)
+
+本地准入的取消竞争可见[获批后取消的回归测试](../../weighted_test.go#L327)。共享请求排队时取消会触发独立的后端清理，见[实现](../../shared.go#L234)和[清理上下文测试](../../shared_test.go#L264)。
 
 ## 待验证：网关失联后，在途工作重叠多久？
 
