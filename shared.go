@@ -7,6 +7,8 @@ import (
 	"math/rand/v2"
 	"sync"
 	"time"
+
+	"github.com/tr1v3r/airlock/internal/protocol"
 )
 
 // SharedOptions specifies one backend resource and bounded network polling.
@@ -398,7 +400,7 @@ func (l *Lease) enterOperation(ctx context.Context) error {
 // Only zero selects a default; invalid nonzero values remain validation errors.
 func (o SharedOptions) withDefaults() SharedOptions {
 	if o.Config.LeaseTTL == 0 {
-		o.Config.LeaseTTL = 30 * time.Second
+		o.Config.LeaseTTL = protocol.DefaultLeaseTTL
 	}
 
 	if o.Config.MaxWait == 0 {
