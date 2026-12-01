@@ -42,7 +42,8 @@ type Options struct {
 
 	// Denominations lists chunk weights; zero defaults to {16,4,1}.
 	// Values are copied and sorted descending; all must be positive.
-	// Growth skips weights larger than the target gap rather than rounding up.
+	// Growth may round the final gap up to the smallest chunk when a waiting
+	// request needs more capacity. MaxHeld and MaxChunks still apply.
 	Denominations []int
 
 	// MaxChunks caps the number of simultaneously held chunks; zero defaults to 12.
@@ -637,13 +638,10 @@ func (m *Manager) step() {
 	demand := max(stats.InUse, m.previousInUse)
 
 	// Saturate before adding so arbitrary weights cannot overflow the estimate.
+	largestWaiter := 0
 	for _, weight := range m.pending {
-		if weight >= m.opts.MaxHeld-demand {
-			demand = m.opts.MaxHeld
-			break
-		}
-
-		demand += weight
+		largestWaiter = max(largestWaiter, weight)
+		demand += min(weight, m.opts.MaxHeld-demand)
 	}
 
 	target := m.opts.MaxHeld
@@ -669,9 +667,17 @@ func (m *Manager) step() {
 			break
 		}
 
+		gap := target - held
+		smallest := m.opts.Denominations[len(m.opts.Denominations)-1]
+		// Cover an actual waiter when every chunk exceeds the remaining gap.
+		// Spare headroom or an idle floor alone never rounds up a holding.
+		if gap < smallest && largestWaiter > 0 && largestWaiter > held-stats.InUse && smallest <= m.opts.MaxHeld-held {
+			gap = smallest
+		}
+
 		acquired := false
 		for _, d := range m.opts.Denominations {
-			if d > target-held {
+			if d > gap {
 				continue
 			}
 
